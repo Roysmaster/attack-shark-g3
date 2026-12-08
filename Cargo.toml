@@ -1,0 +1,32 @@
+[package]
+name = "attack-shark-g3"
+version = "0.1.0"
+edition = "2024"
+description = "Native Linux userspace driver/configurator for the Attack Shark G3 gaming mouse"
+license = "MIT"
+
+[[bin]]
+name = "g3ctl"
+path = "src/main.rs"
+
+[[bin]]
+name = "g3-settings"
+path = "src/ui/main.rs"
+required-features = ["ui"]
+
+[lib]
+name = "g3"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+gtk = { version = "0.10", package = "gtk4", features = ["v4_10"], optional = true }
+libc = "0.2.191"
+
+[profile.release]
+lto = true
+strip = true
+
+[features]
+ui = ["dep:gtk"]

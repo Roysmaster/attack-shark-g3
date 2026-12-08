@@ -1,0 +1,4 @@
+# The vendor feature reports are on USB interface 2. Match the interface
+# and USB device in separate rules because they are different parents.
+SUBSYSTEM=="hidraw", ATTRS{bInterfaceNumber}=="02", ENV{.g3_config}="1"
+SUBSYSTEM=="hidraw", ENV{.g3_config}=="1", ATTRS{idVendor}=="1d57", ATTRS{idProduct}=="fa60|fa61|fa55", TAG+="uaccess"
