@@ -1,9 +1,13 @@
+//! Desktop settings app. Reads and writes go through `g3ctl`, so the app and
+//! the command line share one set of safety checks.
+
 mod view;
 
+use adw::prelude::*;
 use g3::device::Mouse;
 use g3::hidraw::discover;
 use g3::protocol::InputEvent;
-use gtk::{gio, glib, prelude::*};
+use gtk::{gio, glib};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -18,23 +22,13 @@ use std::time::{Duration, Instant};
 use view::{Action, View};
 
 const APP_ID: &str = "io.github.attackshark.G3Settings";
-const STAGE_COLORS: [&str; 8] = [
-    "stage_color_1",
-    "stage_color_2",
-    "stage_color_3",
-    "stage_color_4",
-    "stage_color_5",
-    "stage_color_6",
-    "stage_color_7",
-    "stage_color_8",
-];
 const BATTERY_FRESHNESS: Duration = Duration::from_secs(30);
 
 type Values = HashMap<String, String>;
 type CommandResult = Result<String, String>;
 
 fn main() -> glib::ExitCode {
-    let app = gtk::Application::builder().application_id(APP_ID).build();
+    let app = adw::Application::builder().application_id(APP_ID).build();
     let running: RefCell<Option<Rc<Settings>>> = RefCell::new(None);
     let quit = gio::SimpleAction::new("quit", None);
     quit.connect_activate(glib::clone!(
@@ -46,6 +40,13 @@ fn main() -> glib::ExitCode {
         }
     ));
     app.add_action(&quit);
+    let about = gio::SimpleAction::new("about", None);
+    about.connect_activate(glib::clone!(
+        #[weak]
+        app,
+        move |_, _| view::show_about(app.active_window().as_ref())
+    ));
+    app.add_action(&about);
     app.set_accels_for_action("app.quit", &["<Primary>q"]);
 
     app.connect_activate(move |app| {
@@ -99,7 +100,7 @@ impl Drop for Watch {
 }
 
 struct Settings {
-    app: glib::WeakRef<gtk::Application>,
+    app: glib::WeakRef<adw::Application>,
     view: View,
     cli: PathBuf,
     node: RefCell<Option<PathBuf>>,
@@ -117,7 +118,7 @@ struct Settings {
 }
 
 impl Settings {
-    fn new(app: &gtk::Application) -> Rc<Self> {
+    fn new(app: &adw::Application) -> Rc<Self> {
         let cli = std::env::current_exe()
             .ok()
             .map(|path| path.with_file_name("g3ctl"))
@@ -201,11 +202,10 @@ impl Settings {
             .device
             .widget()
             .set_sensitive(!busy && self.node.borrow().is_some());
-        self.view.stack.set_sensitive(
+        self.view.settings.set_sensitive(
             !busy && !self.values.borrow().is_empty() && !self.profile_changed.get(),
         );
-        self.view.spinner.set_visible(busy);
-        self.view.spinner.set_spinning(busy);
+        self.view.set_busy(busy);
     }
 
     fn rescan(self: &Rc<Self>) {
@@ -215,7 +215,8 @@ impl Settings {
         let devices = match discover() {
             Ok(devices) => devices,
             Err(err) => {
-                self.view.message.set_text(&format!("{err:#}"));
+                self.view
+                    .show_placeholder("Cannot search for mice", &format!("{err:#}"));
                 return;
             }
         };
@@ -231,9 +232,8 @@ impl Settings {
         let picker = &self.view.device;
         self.scanning.set(true);
         picker.clear();
-        if devices.is_empty() {
-            picker.append("", "No device");
-        }
+        // One mouse is the normal case and needs no choosing.
+        picker.widget().set_visible(devices.len() > 1);
         for device in devices {
             let node = device.node.to_string_lossy();
             picker.append(&node, &node);
@@ -260,18 +260,21 @@ impl Settings {
         if id.is_empty() {
             self.retry_watch
                 .set(Some(Instant::now() + Duration::from_secs(5)));
-            self.view
-                .device_status
-                .set_text("Mouse or receiver disconnected");
-            self.view
-                .message
-                .set_text("Connect your mouse or receiver, then select Refresh.");
+            self.view.set_device_status("No mouse connected");
+            self.view.show_placeholder(
+                "No mouse found",
+                "Connect the receiver or USB cable. The mouse is detected automatically.",
+            );
         } else {
-            self.view.device_status.set_text(id);
+            self.view.set_device_status(id);
             if self.watch.borrow().is_none() {
                 self.start_watching();
             }
-            self.refresh("Settings loaded.");
+            if self.values.borrow().is_empty() {
+                self.view
+                    .show_placeholder("Reading settings…", "This takes a few seconds.");
+            }
+            self.refresh(None);
         }
     }
 
@@ -325,7 +328,7 @@ impl Settings {
         }
         self.render_battery(false);
         if !self.busy.get() && (self.profile_changed.get() || read_dpi_settings) {
-            self.refresh("Active profile reloaded.");
+            self.refresh(None);
         } else if !self.busy.get()
             && self
                 .retry_watch
@@ -350,9 +353,13 @@ impl Settings {
         match display {
             Some((level, stale)) => {
                 let icon_level = (u16::from(level) + 5) / 10 * 10;
-                self.view
-                    .battery_icon
-                    .set_icon_name(Some(&format!("battery-level-{icon_level}-symbolic")));
+                // Adwaita and Breeze name their battery icons differently.
+                let icon = gio::ThemedIcon::from_names(&[
+                    &format!("battery-level-{icon_level}-symbolic"),
+                    &format!("battery-{icon_level:03}-symbolic"),
+                    "battery-good-symbolic",
+                ]);
+                self.view.battery_icon.set_from_gicon(&icon);
                 let suffix = if stale { " · last seen" } else { "" };
                 self.view
                     .battery_text
@@ -398,24 +405,24 @@ impl Settings {
             return;
         };
         let notification = gio::Notification::new(&format!("{dpi} DPI"));
-        notification.set_icon(&gio::ThemedIcon::new("input-mouse"));
+        notification.set_icon(&gio::ThemedIcon::new(APP_ID));
         app.send_notification(Some("dpi"), &notification);
         self.notification_until
             .set(Some(Instant::now() + Duration::from_secs(3)));
     }
 
-    fn refresh(self: &Rc<Self>, message: &'static str) {
+    fn refresh(self: &Rc<Self>, message: Option<&'static str>) {
         self.profile_changed.set(false);
         self.run(
             vec!["status".into()],
             "Reading the active profile…",
-            |this, result| {
+            move |this, result| {
                 let out = match result {
                     Ok(out) => out,
                     Err(err) => {
                         this.values.borrow_mut().clear();
                         this.set_busy(false);
-                        this.view.message.set_text(&err);
+                        this.view.show_placeholder("Cannot read the mouse", &err);
                         return;
                     }
                 };
@@ -434,10 +441,13 @@ impl Settings {
                     .map(|path| path.display().to_string())
                     .unwrap_or_default();
                 this.view
-                    .device_status
-                    .set_text(&format!("Profile {profile} of {maximum}  ·  {node}"));
-                for (key, widget) in &this.view.field {
-                    widget.set(get(key));
+                    .set_device_status(&format!("Profile {profile} of {maximum}  ·  {node}"));
+                // The stage count determines the choices for the active stage.
+                this.view.field["stages"].set(get("stages"));
+                for (&key, widget) in &this.view.field {
+                    if key != "stages" {
+                        widget.set(get(key));
+                    }
                 }
                 for (key, label) in &this.view.button_labels {
                     label.set_text(
@@ -463,7 +473,10 @@ impl Settings {
                     }
                 }
                 this.set_busy(false);
-                this.view.message.set_text(message);
+                this.view.show_settings();
+                if let Some(message) = message {
+                    this.view.toast(message);
+                }
             },
         );
     }
@@ -471,20 +484,9 @@ impl Settings {
     fn apply(self: &Rc<Self>, action: Action) {
         use Action::*;
         match action {
-            Dpi => {
-                let mut args =
-                    self.changed("dpi", &[("stages", "--stages"), ("active", "--active")]);
-                for (i, key) in STAGE_COLORS.iter().enumerate() {
-                    let color = self.view.field[key]
-                        .value()
-                        .trim_start_matches('#')
-                        .to_ascii_lowercase();
-                    if !color.is_empty() && self.values.borrow().get(*key) != Some(&color) {
-                        args.extend(["--color".into(), format!("{}={color}", i + 1).into()]);
-                    }
-                }
-                self.write_changes(args);
-            }
+            Dpi => self.write_changes(
+                self.changed("dpi", &[("stages", "--stages"), ("active", "--active")]),
+            ),
             Sensor => self.write_changes(self.changed(
                 "sensor",
                 &[
@@ -495,14 +497,6 @@ impl Settings {
                 ],
             )),
             Polling => self.write_changes(self.changed("polling", &[("polling", "")])),
-            Lighting => self.write_changes(self.changed(
-                "lighting",
-                &[
-                    ("light_mode", "--mode"),
-                    ("light_color", "--color"),
-                    ("light_speed", "--speed"),
-                ],
-            )),
             Power => self.write_changes(self.changed(
                 "power",
                 &[("sleep", "--sleep"), ("deep_sleep", "--deep-sleep")],
@@ -515,7 +509,7 @@ impl Settings {
                     name => name.to_owned(),
                 };
                 if button.is_empty() || action.is_empty() {
-                    self.view.message.set_text("Choose a button and an action.");
+                    self.view.toast("Choose a button and an action first.");
                 } else {
                     self.write(vec![
                         "button".into(),
@@ -532,8 +526,7 @@ impl Settings {
                 let payload = self.view.macro_payload.text();
                 if button.is_empty() || kind.is_empty() || mode.is_empty() || payload.is_empty() {
                     self.view
-                        .message
-                        .set_text("Choose a button, enter a macro and select its playback mode.");
+                        .toast("Choose a button and playback mode, and enter a macro.");
                 } else {
                     self.write(vec![
                         "macro".into(),
@@ -542,7 +535,7 @@ impl Settings {
                         "--mode".into(),
                         mode.into(),
                         "--repeat".into(),
-                        self.view.macro_repeat.value_as_int().to_string().into(),
+                        (self.view.macro_repeat.value() as u8).to_string().into(),
                     ]);
                 }
             }
@@ -585,9 +578,7 @@ impl Settings {
 
     fn write_changes(self: &Rc<Self>, args: Vec<OsString>) {
         if args.len() == 1 {
-            self.view
-                .message
-                .set_text("Change a value before applying.");
+            self.view.toast("Nothing to apply: no values changed.");
         } else {
             self.write(args);
         }
@@ -611,8 +602,8 @@ impl Settings {
             args,
             "Saving and checking the settings…",
             |this, result| match result {
-                Ok(_) => this.refresh("Settings saved to the mouse."),
-                Err(err) => this.view.message.set_text(&err),
+                Ok(_) => this.refresh(Some("Settings saved to the mouse.")),
+                Err(err) => this.view.show_error("Cannot save the settings", &err),
             },
         );
     }
@@ -635,10 +626,7 @@ impl Settings {
                 Ok(file) => match file.path() {
                     Some(path) => path,
                     None => {
-                        settings
-                            .view
-                            .message
-                            .set_text("Choose a backup on a local filesystem.");
+                        settings.view.toast("Choose a file on a local filesystem.");
                         return;
                     }
                 },
@@ -649,7 +637,9 @@ impl Settings {
                     return;
                 }
                 Err(err) => {
-                    settings.view.message.set_text(err.message());
+                    settings
+                        .view
+                        .show_error("Cannot open the file", err.message());
                     return;
                 }
             };
@@ -659,11 +649,14 @@ impl Settings {
                 vec!["backup".into(), "--output".into(), path.into_os_string()],
                 false,
             ) {
-                settings.run(args, "Saving profile backup…", |this, result| {
-                    this.view
-                        .message
-                        .set_text(&result.unwrap_or_else(|err| err));
-                });
+                settings.run(
+                    args,
+                    "Saving profile backup…",
+                    |this, result| match result {
+                        Ok(_) => this.view.toast("Profile backup saved."),
+                        Err(err) => this.view.show_error("Cannot save the backup", &err),
+                    },
+                );
             }
         };
         if save {
@@ -698,7 +691,7 @@ impl Settings {
                 return;
             }
         };
-        self.view.message.set_text(progress);
+        self.view.set_progress(progress);
         self.set_busy(true);
         let settings = Rc::downgrade(self);
         let child = process.clone();

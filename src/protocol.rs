@@ -1167,7 +1167,8 @@ pub fn decode_input(report: &[u8]) -> Option<InputEvent> {
         0x2000 => InputEvent::Profile(report[3]),
         0x4010 if report[4] <= 10 => InputEvent::Battery(report[4] * 10),
         // The G3 broadcasts the percentage directly as 03 0e 40 state level.
-        0x400e if matches!(report[3], 0x01 | 0x03) && report[4] <= 100 => {
+        // State: 1 on battery, 2 full, 3 charging.
+        0x400e if matches!(report[3], 0x01..=0x03) && report[4] <= 100 => {
             InputEvent::Battery(report[4])
         }
         0x4055 if report[4] <= 100 => InputEvent::Battery(report[4]),
@@ -1327,12 +1328,18 @@ mod tests {
             Some(InputEvent::Battery(100))
         );
         assert_eq!(
+            decode_input(&[0x03, 0x0e, 0x40, 0x02, 0x64]),
+            Some(InputEvent::Battery(100)),
+            "a fully charged mouse still reports its level"
+        );
+        assert_eq!(
             decode_input(&[0x03, 0x0e, 0x40, 0x03, 0x09]),
             Some(InputEvent::Battery(9))
         );
         for invalid in [
             [0x03, 0x0e, 0x01, 0x00, 0x00],
             [0x03, 0x0e, 0x40, 0x00, 0x00],
+            [0x03, 0x0e, 0x40, 0x04, 0x01],
             [0x03, 0x0e, 0x40, 0x01, 0x65],
         ] {
             assert_eq!(decode_input(&invalid), Some(InputEvent::Unknown(invalid)));

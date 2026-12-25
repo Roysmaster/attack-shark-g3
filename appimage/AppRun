@@ -1,0 +1,28 @@
+#!/bin/sh
+set -eu
+
+appdir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+export XDG_DATA_DIRS="$appdir/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+
+case "${1:-}" in
+    --cli)
+        shift
+        exec "$appdir/usr/bin/g3ctl" "$@"
+        ;;
+    --install-udev)
+        if [ "$#" -ne 1 ]; then
+            printf '%s\n' "Usage: $0 --install-udev" >&2
+            exit 2
+        fi
+        # Copy out of the AppImage FUSE mount so sudo can read the rule.
+        work=$(mktemp -d)
+        trap 'rm -f -- "$work/70-attack-shark-g3.rules"; rmdir -- "$work"' EXIT
+        cp -- "$appdir/usr/lib/udev/rules.d/70-attack-shark-g3.rules" "$work/"
+        sudo install -Dm644 -- "$work/70-attack-shark-g3.rules" /etc/udev/rules.d/70-attack-shark-g3.rules
+        sudo udevadm control --reload
+        printf '%s\n' "Mouse permissions installed. Unplug and reconnect the receiver or USB cable."
+        ;;
+    *)
+        exec "$appdir/usr/bin/g3-settings" "$@"
+        ;;
+esac

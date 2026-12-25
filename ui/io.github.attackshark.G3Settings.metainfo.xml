@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.attackshark.G3Settings</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Attack Shark G3</name>
+  <summary>Configure the Attack Shark G3 gaming mouse</summary>
+  <url type="homepage">https://github.com/Roysmaster/attack-shark-g3</url>
+  <developer id="io.github.attackshark">
+    <name>Attack Shark G3 Linux driver contributors</name>
+  </developer>
+  <description>
+    <p>
+      Change the settings stored in an Attack Shark G3 mouse without Windows or
+      vendor software. This is a community project, not affiliated with Attack
+      Shark.
+    </p>
+    <ul>
+      <li>DPI stages, polling rate and sensor options</li>
+      <li>Sleep timers and button debounce</li>
+      <li>Button remapping and onboard macros</li>
+      <li>Onboard profiles, with backup and restore</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.attackshark.G3Settings.desktop</launchable>
+  <provides>
+    <binary>g3-settings</binary>
+    <binary>g3ctl</binary>
+    <modalias>usb:v1D57pFA60d*</modalias>
+    <modalias>usb:v1D57pFA61d*</modalias>
+    <modalias>usb:v1D57pFA55d*</modalias>
+  </provides>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.2.0" date="2026-12-24"/>
+    <release version="0.1.0" date="2026-12-07"/>
+  </releases>
+</component>

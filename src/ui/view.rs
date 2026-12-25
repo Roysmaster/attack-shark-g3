@@ -1,5 +1,10 @@
-use gtk::{glib, prelude::*};
+//! Window layout. Holds widgets only; behaviour lives in `main.rs`.
+
+use adw::prelude::*;
+use gtk::{gio, glib};
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
+
+use g3::protocol::{ACTIONS, DPI_MAX, DPI_MIN, MAX_DPI_STAGES, MAX_PROFILES, POLLING_RATES};
 
 pub const BATTERY_CHECK: &str = "Show the latest battery reading";
 pub const BUTTONS: &[(&str, &str)] = &[
@@ -10,51 +15,120 @@ pub const BUTTONS: &[(&str, &str)] = &[
     ("forward", "Forward"),
     ("back", "Back"),
 ];
+/// One editable setting, exchanged with `g3ctl` as text.
+///
+/// Controls cannot display every value a mouse may report, such as an unknown
+/// timer encoding. An untouched field therefore returns exactly what was
+/// loaded, so applying one change never rewrites a neighbouring setting.
+pub struct Field {
+    input: Input,
+    loaded: RefCell<Option<Loaded>>,
+}
 
-const CSS: &str = "
-.heading { font-size: 25px; font-weight: 800; }
-.dim-label { opacity: 0.75; }
-.panel { border: 1px solid alpha(@theme_fg_color, 0.16); border-radius: 12px;
-         background: alpha(@theme_fg_color, 0.035); padding: 16px; }
-.section { font-weight: 700; font-size: 16px; }
-.footer { border-top: 1px solid alpha(@theme_fg_color, 0.16); padding: 12px 20px; }
-.battery-icon { margin-right: 5px; }
-";
+struct Loaded {
+    raw: String,
+    shown: String,
+}
 
-pub enum Field {
-    Entry(gtk::Entry),
+enum Input {
     Choice(Choice),
+    Spin(adw::SpinRow),
+    Switch(adw::SwitchRow),
+    Stages {
+        count: adw::SpinRow,
+        rows: Vec<adw::SpinRow>,
+    },
 }
 
 impl Field {
-    pub fn value(&self) -> String {
-        match self {
-            Self::Entry(entry) => entry.text().trim().to_owned(),
-            Self::Choice(combo) => combo.value(),
+    fn new(input: Input) -> Self {
+        Self {
+            input,
+            loaded: RefCell::new(None),
         }
     }
 
-    pub fn set(&self, value: &str) {
+    pub fn value(&self) -> String {
+        let shown = self.input.get();
+        match &*self.loaded.borrow() {
+            Some(loaded) if loaded.shown == shown => loaded.raw.clone(),
+            _ => shown,
+        }
+    }
+
+    pub fn set(&self, raw: &str) {
+        self.input.set(raw);
+        self.loaded.replace(Some(Loaded {
+            raw: raw.to_owned(),
+            shown: self.input.get(),
+        }));
+    }
+}
+
+impl Input {
+    fn get(&self) -> String {
         match self {
-            Self::Entry(entry) => entry.set_text(value),
-            Self::Choice(combo) => combo.select(value),
+            Self::Choice(choice) => choice.value(),
+            Self::Spin(row) => spin_text(row),
+            Self::Switch(row) => if row.is_active() { "on" } else { "off" }.to_owned(),
+            Self::Stages { count, rows } => rows
+                .iter()
+                .take(count.value() as usize)
+                .map(spin_text)
+                .collect::<Vec<_>>()
+                .join(","),
+        }
+    }
+
+    fn set(&self, raw: &str) {
+        match self {
+            Self::Choice(choice) => choice.select(raw),
+            Self::Spin(row) => {
+                if let Ok(value) = raw.parse() {
+                    row.set_value(value);
+                }
+            }
+            Self::Switch(row) => row.set_active(raw == "on"),
+            Self::Stages { count, rows } => {
+                let stages: Vec<f64> = raw.split(',').filter_map(|s| s.parse().ok()).collect();
+                count.set_value(stages.len() as f64);
+                for (row, dpi) in rows.iter().zip(stages) {
+                    row.set_value(dpi);
+                }
+            }
         }
     }
 }
 
+fn spin_text(row: &adw::SpinRow) -> String {
+    ((row.value() * 10.0).round() / 10.0).to_string()
+}
+
+/// A drop-down whose entries carry an ID separate from their label.
 #[derive(Clone)]
 pub struct Choice {
-    widget: gtk::DropDown,
+    // A gtk::DropDown or adw::ComboRow; both have the same `selected` property.
+    widget: gtk::Widget,
     labels: gtk::StringList,
     ids: Rc<RefCell<Vec<String>>>,
 }
 
 impl Choice {
-    pub fn new(options: &[(&str, &str)], placeholder: &str) -> Self {
+    fn drop_down() -> Self {
         let labels = gtk::StringList::new(&[]);
         let widget = gtk::DropDown::new(Some(labels.clone()), gtk::Expression::NONE);
+        Self {
+            widget: widget.upcast(),
+            labels,
+            ids: Default::default(),
+        }
+    }
+
+    fn row(title: &str, options: &[(&str, &str)], placeholder: &str) -> (adw::ComboRow, Self) {
+        let labels = gtk::StringList::new(&[]);
+        let row = adw::ComboRow::builder().title(title).model(&labels).build();
         let choice = Self {
-            widget,
+            widget: row.clone().upcast(),
             labels,
             ids: Default::default(),
         };
@@ -62,7 +136,7 @@ impl Choice {
         for (id, label) in options {
             choice.append(id, label);
         }
-        choice
+        (row, choice)
     }
 
     pub fn append(&self, id: &str, label: &str) {
@@ -76,43 +150,38 @@ impl Choice {
     }
 
     pub fn value(&self) -> String {
+        let selected = self.widget.property::<u32>("selected");
         self.ids
             .borrow()
-            .get(self.widget.selected() as usize)
+            .get(selected as usize)
             .cloned()
             .unwrap_or_default()
     }
 
     pub fn select(&self, value: &str) {
-        let index = self
-            .ids
-            .borrow()
-            .iter()
-            .position(|id| id == value)
-            .unwrap_or(0);
-        self.widget.set_selected(index as u32);
+        let index = self.ids.borrow().iter().position(|id| id == value);
+        self.widget
+            .set_property("selected", index.unwrap_or(0) as u32);
     }
 
     pub fn connect_changed(&self, changed: impl Fn(String) + 'static) {
         let ids = self.ids.clone();
-        self.widget.connect_selected_notify(move |widget| {
-            let value = ids
-                .borrow()
-                .get(widget.selected() as usize)
-                .cloned()
-                .unwrap_or_default();
-            changed(value);
-        });
+        self.widget
+            .connect_notify_local(Some("selected"), move |widget, _| {
+                let selected = widget.property::<u32>("selected");
+                let value = ids.borrow().get(selected as usize).cloned();
+                changed(value.unwrap_or_default());
+            });
     }
 
-    pub fn widget(&self) -> &gtk::DropDown {
+    pub fn widget(&self) -> &gtk::Widget {
         &self.widget
     }
 }
 
-pub fn append_numbers(combo: &Choice, values: impl IntoIterator<Item = u32>, unit: &str) {
+pub fn append_numbers(choice: &Choice, values: impl IntoIterator<Item = u32>, unit: &str) {
     for n in values {
-        combo.append(&n.to_string(), &format!("{n}{unit}"));
+        choice.append(&n.to_string(), &format!("{n}{unit}"));
     }
 }
 
@@ -123,7 +192,6 @@ pub enum Action {
     Dpi,
     Sensor,
     Polling,
-    Lighting,
     Power,
     Debounce,
     Remap,
@@ -135,13 +203,10 @@ pub enum Action {
 }
 
 pub struct View {
-    pub window: gtk::ApplicationWindow,
-    pub device_status: gtk::Label,
+    pub window: adw::ApplicationWindow,
     pub device: Choice,
     pub refresh: gtk::Button,
-    pub stack: gtk::Stack,
-    pub message: gtk::Label,
-    pub spinner: gtk::Spinner,
+    pub settings: adw::ViewStack,
     pub battery: gtk::Button,
     pub battery_icon: gtk::Image,
     pub battery_text: gtk::Label,
@@ -149,379 +214,519 @@ pub struct View {
     pub button_labels: NamedWidgets<gtk::Label>,
     pub remap_button: Choice,
     pub remap_action: Choice,
-    pub custom_action: gtk::Entry,
+    pub custom_action: adw::EntryRow,
     pub macro_button: Choice,
     pub macro_kind: Choice,
-    pub macro_payload: gtk::Entry,
+    pub macro_payload: adw::EntryRow,
     pub macro_mode: Choice,
-    pub macro_repeat: gtk::SpinButton,
+    pub macro_repeat: adw::SpinRow,
     pub profile: Choice,
     pub profile_limit: Choice,
     pub actions: Vec<(gtk::Button, Action)>,
+    pages: gtk::Stack,
+    placeholder: adw::StatusPage,
+    toasts: adw::ToastOverlay,
+    device_status: gtk::Label,
+    progress: gtk::Label,
+    spinner: gtk::Spinner,
 }
 
 impl View {
-    pub fn new(app: &gtk::Application) -> Self {
-        use Action::*;
-        let window = gtk::ApplicationWindow::builder()
-            .application(app)
-            .title("Attack Shark G3")
-            .default_width(780)
-            .default_height(700)
-            .build();
-
-        let provider = gtk::CssProvider::new();
-        provider.load_from_data(CSS);
-        gtk::style_context_add_provider_for_display(
-            &gtk::prelude::WidgetExt::display(&window),
-            &provider,
-            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-        );
-
-        let header = gtk::HeaderBar::new();
-        header.set_title_widget(Some(&gtk::Label::new(Some("Mouse Settings"))));
-        let refresh = gtk::Button::with_label("Refresh");
-        let menu = gio_menu();
-        header.pack_end(&menu);
-        header.pack_end(&refresh);
-        window.set_titlebar(Some(&header));
-
-        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        window.set_child(Some(&root));
-        let intro = gtk::Box::builder()
-            .spacing(16)
-            .margin_top(20)
-            .margin_bottom(18)
-            .margin_start(24)
-            .margin_end(24)
-            .build();
-        let mouse = gtk::Image::from_icon_name("input-mouse-symbolic");
-        mouse.set_pixel_size(36);
-        intro.append(&mouse);
-        let identity = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(3)
-            .hexpand(true)
-            .build();
-        let heading = text("Attack Shark G3");
-        heading.add_css_class("heading");
-        identity.append(&heading);
-        let device_status = text("Detecting mouse…");
-        device_status.add_css_class("dim-label");
-        identity.append(&device_status);
-        intro.append(&identity);
-        let device = Choice::new(&[], "No device");
-        device.widget().set_valign(gtk::Align::Center);
-        intro.append(device.widget());
-        root.append(&intro);
-
-        let stack = gtk::Stack::builder()
-            .vexpand(true)
-            .transition_type(gtk::StackTransitionType::Crossfade)
-            .build();
-        let switcher = gtk::StackSwitcher::builder()
-            .stack(&stack)
-            .halign(gtk::Align::Center)
-            .margin_bottom(4)
-            .build();
-        root.append(&switcher);
-        root.append(&stack);
-
+    pub fn new(app: &adw::Application) -> Self {
+        let settings = adw::ViewStack::new();
         let mut form = Form::default();
-        let performance = page(&stack, "performance", "Performance");
-        let grid = panel(&performance, "DPI stages");
-        form.entry(&grid, 0, "DPI values", "stages", "800, 1600, 3200");
-        form.number(&grid, 1, "Active stage", "active", 1..=8, "");
-        let colors = gtk::Expander::new(Some("Stage indicator colors"));
-        let color_grid = grid_with_spacing();
-        color_grid.set_margin_top(12);
-        for (i, key) in super::STAGE_COLORS.iter().enumerate() {
-            form.entry(
-                &color_grid,
-                i as i32,
-                &format!("Stage {} · hex", i + 1),
-                key,
-                "RRGGBB",
-            );
-        }
-        colors.set_child(Some(&color_grid));
-        grid.attach(&colors, 0, 2, 2, 1);
-        form.apply(&grid, 3, "Apply DPI", Dpi);
+        performance_page(&settings, &mut form);
+        power_page(&settings, &mut form);
+        let buttons = buttons_page(&settings, &mut form);
+        let (profile, profile_limit) = profiles_page(&settings, &mut form);
 
-        let grid = panel(&performance, "Sensor");
-        form.number(&grid, 0, "Lift-off distance", "lod", [1, 2], " mm");
-        for (i, (key, label)) in [
-            ("motion_sync", "Motion sync"),
-            ("angle_snap", "Angle snapping"),
-            ("ripple", "Ripple control"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            form.choice(
-                &grid,
-                i as i32 + 1,
-                label,
-                key,
-                &[("off", "Off"), ("on", "On")],
-            );
-        }
-        form.apply(&grid, 4, "Apply sensor settings", Sensor);
-
-        let grid = panel(&performance, "Polling rate");
-        form.number(
-            &grid,
-            0,
-            "Report frequency",
-            "polling",
-            g3::protocol::POLLING_RATES.iter().copied(),
-            " Hz",
-        );
-        form.apply(&grid, 1, "Apply rate", Polling);
-
-        let preferences = page(&stack, "preferences", "Lighting & Power");
-        let grid = panel(&preferences, "Lighting");
-        form.choice(
-            &grid,
-            0,
-            "Mode",
-            "light_mode",
-            &[
-                ("off", "Off"),
-                ("static", "Static"),
-                ("breathing", "Breathing"),
-                ("neon", "Neon"),
-                ("color-breathing", "Color breathing"),
-                ("static-dpi", "Static DPI"),
-                ("breathing-dpi", "Breathing DPI"),
-            ],
-        );
-        form.entry(&grid, 1, "Color · hex", "light_color", "RRGGBB");
-        form.number(&grid, 2, "Animation speed", "light_speed", 1..=5, "");
-        form.apply(&grid, 3, "Apply lighting", Lighting);
-
-        let grid = panel(&preferences, "Power saving");
-        form.entry(&grid, 0, "Sleep after · minutes", "sleep", "0.5–30");
-        form.entry(&grid, 1, "Deep sleep after · minutes", "deep_sleep", "1–60");
-        form.apply(&grid, 2, "Apply timers", Power);
-
-        let grid = panel(&preferences, "Button response");
-        form.number(&grid, 0, "Debounce", "debounce", (4..=50).step_by(2), " ms");
-        form.apply(&grid, 1, "Apply debounce", Debounce);
-
-        let buttons = page(&stack, "buttons", "Buttons");
-        let grid = panel(&buttons, "Button assignments");
-        let mut button_labels = HashMap::new();
-        for (i, &(key, title)) in BUTTONS.iter().enumerate() {
-            let value = text("—");
-            value.add_css_class("dim-label");
-            row(&grid, i as i32, title, &value);
-            button_labels.insert(key, value);
-        }
-        let grid = panel(&buttons, "Remap a button");
-        let remap_button = Choice::new(BUTTONS, "Choose a button");
-        let remap_action = Choice::new(&[], "Custom shortcut or action");
-        for (name, _) in g3::protocol::ACTIONS {
-            remap_action.append(name, &name.replace('-', " "));
-        }
-        let custom_action = gtk::Entry::builder().placeholder_text("key:ctrl+c").build();
-        row(&grid, 0, "Button", remap_button.widget());
-        row(&grid, 1, "Action", remap_action.widget());
-        row(&grid, 2, "Custom action", &custom_action);
-        remap_action.connect_changed(glib::clone!(
-            #[weak]
-            custom_action,
-            move |value| {
-                custom_action.set_sensitive(value.is_empty());
-            }
-        ));
-        form.apply(&grid, 3, "Assign action", Remap);
-
-        let grid = panel(&buttons, "Onboard macro");
-        let macro_button = Choice::new(BUTTONS, "Choose a button");
-        let macro_kind = Choice::new(
-            &[("script", "Script"), ("text", "Type text · US layout")],
-            "Choose input type",
-        );
-        macro_kind.select("script");
-        let macro_payload = gtk::Entry::builder()
-            .placeholder_text("tap:a wait:500 tap:b")
+        // Shown instead of the settings while there is nothing to edit.
+        let placeholder = adw::StatusPage::builder()
+            .icon_name("input-mouse-symbolic")
             .build();
-        let macro_mode = Choice::new(
-            &[
-                ("once", "Repeat count"),
-                ("toggle", "Toggle"),
-                ("hold", "While held"),
-            ],
-            "Choose playback",
-        );
-        macro_mode.select("once");
-        let macro_repeat = gtk::SpinButton::with_range(1.0, 255.0, 1.0);
-        macro_kind.connect_changed(glib::clone!(
-            #[weak]
-            macro_payload,
-            move |value| {
-                let hint = if value == "text" {
-                    "Text to type"
-                } else {
-                    "tap:a wait:500 tap:b"
-                };
-                macro_payload.set_placeholder_text(Some(hint));
-            }
-        ));
-        macro_mode.connect_changed(glib::clone!(
-            #[weak]
-            macro_repeat,
-            move |value| {
-                macro_repeat.set_sensitive(value == "once");
-            }
-        ));
-        row(&grid, 0, "Button", macro_button.widget());
-        row(&grid, 1, "Input type", macro_kind.widget());
-        row(&grid, 2, "Macro", &macro_payload);
-        row(&grid, 3, "Playback", macro_mode.widget());
-        row(&grid, 4, "Repetitions", &macro_repeat);
-        form.apply(&grid, 5, "Save macro", Macro);
+        let pages = gtk::Stack::builder()
+            .transition_type(gtk::StackTransitionType::Crossfade)
+            .vexpand(true)
+            .build();
+        pages.add_named(&placeholder, Some("placeholder"));
+        pages.add_named(&settings, Some("settings"));
+        let toasts = adw::ToastOverlay::new();
+        toasts.set_child(Some(&pages));
 
-        let profiles = page(&stack, "profiles", "Profiles & Backup");
-        let grid = panel(&profiles, "Onboard profiles");
-        let profile = Choice::new(&[], "Choose a profile");
-        let profile_limit = Choice::new(&[], "Choose a limit");
-        append_numbers(
-            &profile_limit,
-            1..=u32::from(g3::protocol::MAX_PROFILES),
-            "",
-        );
-        row(&grid, 0, "Active profile", profile.widget());
-        form.apply(&grid, 1, "Switch profile", SwitchProfile);
-        row(&grid, 2, "Profiles in rotation", profile_limit.widget());
-        form.apply(&grid, 3, "Apply profile limit", ProfileLimit);
-        let grid = panel(&profiles, "Profile backup");
-        let explanation = text(
-            "Backups include DPI, sensor, preferences, polling and button bindings. Macro recordings are stored separately by the mouse.",
-        );
-        explanation.add_css_class("dim-label");
-        grid.attach(&explanation, 0, 0, 2, 1);
-        let files = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        for (title, action) in [("Save backup…", Backup), ("Restore backup…", Restore)] {
-            let button = gtk::Button::with_label(title);
-            files.append(&button);
-            form.actions.push((button, action));
-        }
-        grid.attach(&files, 0, 1, 2, 1);
+        let refresh = gtk::Button::builder()
+            .icon_name("view-refresh-symbolic")
+            .tooltip_text("Read the settings again")
+            .build();
+        let device = Choice::drop_down();
+        device.widget().set_tooltip_text(Some("Mouse to configure"));
+        let switcher = adw::ViewSwitcher::builder()
+            .stack(&settings)
+            .policy(adw::ViewSwitcherPolicy::Wide)
+            .build();
+        let header = adw::HeaderBar::builder().title_widget(&switcher).build();
+        header.pack_start(&refresh);
+        header.pack_start(device.widget());
+        header.pack_end(&app_menu());
 
-        let footer = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        footer.add_css_class("footer");
-        let spinner = gtk::Spinner::builder()
-            .valign(gtk::Align::Center)
+        let spinner = gtk::Spinner::builder().visible(false).build();
+        let device_status = gtk::Label::builder()
+            .xalign(0.0)
+            .hexpand(true)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .css_classes(["dim-label"])
+            .build();
+        let progress = gtk::Label::builder()
+            .xalign(0.0)
+            .hexpand(true)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
             .visible(false)
             .build();
-        footer.append(&spinner);
-        let message = text("Connect your mouse or receiver.");
-        message.set_hexpand(true);
-        message.set_selectable(true);
-        footer.append(&message);
-        let battery = gtk::Button::builder()
-            .valign(gtk::Align::Center)
-            .sensitive(false)
-            .build();
-        let charge = gtk::Box::new(gtk::Orientation::Horizontal, 3);
         let battery_icon = gtk::Image::from_icon_name("battery-missing-symbolic");
-        battery_icon.add_css_class("battery-icon");
-        let battery_text = gtk::Label::new(Some("Battery —"));
+        let battery_text = gtk::Label::builder()
+            .label("Battery —")
+            .css_classes(["numeric"])
+            .build();
+        let charge = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         charge.append(&battery_icon);
         charge.append(&battery_text);
-        battery.set_child(Some(&charge));
-        battery.set_tooltip_text(Some(BATTERY_CHECK));
+        let battery = gtk::Button::builder()
+            .child(&charge)
+            .css_classes(["flat"])
+            .sensitive(false)
+            .tooltip_text(BATTERY_CHECK)
+            .build();
+        let footer = gtk::Box::builder()
+            .spacing(8)
+            .margin_start(12)
+            .margin_end(6)
+            .margin_top(4)
+            .margin_bottom(4)
+            .build();
+        footer.append(&spinner);
+        footer.append(&progress);
+        footer.append(&device_status);
         footer.append(&battery);
-        root.append(&footer);
+
+        let switcher_bar = adw::ViewSwitcherBar::builder().stack(&settings).build();
+        let layout = adw::ToolbarView::builder()
+            .content(&toasts)
+            .bottom_bar_style(adw::ToolbarStyle::RaisedBorder)
+            .build();
+        layout.add_top_bar(&header);
+        layout.add_bottom_bar(&footer);
+        layout.add_bottom_bar(&switcher_bar);
+
+        let window = adw::ApplicationWindow::builder()
+            .application(app)
+            .title("Attack Shark G3")
+            .icon_name(super::APP_ID)
+            .default_width(900)
+            .default_height(760)
+            .width_request(360)
+            .height_request(400)
+            .content(&layout)
+            .build();
+        // Move the page switcher to the bottom when the window is narrow.
+        let narrow = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+            adw::BreakpointConditionLengthType::MaxWidth,
+            760.0,
+            adw::LengthUnit::Sp,
+        ));
+        narrow.add_setter(
+            &header,
+            "title-widget",
+            Some(&None::<gtk::Widget>.to_value()),
+        );
+        narrow.add_setter(&switcher_bar, "reveal", Some(&true.to_value()));
+        window.add_breakpoint(narrow);
 
         Self {
             window,
-            device_status,
             device,
             refresh,
-            stack,
-            message,
-            spinner,
+            settings,
             battery,
             battery_icon,
             battery_text,
             field: form.fields,
-            button_labels,
-            remap_button,
-            remap_action,
-            custom_action,
-            macro_button,
-            macro_kind,
-            macro_payload,
-            macro_mode,
-            macro_repeat,
+            button_labels: buttons.labels,
+            remap_button: buttons.remap_button,
+            remap_action: buttons.remap_action,
+            custom_action: buttons.custom_action,
+            macro_button: buttons.macro_button,
+            macro_kind: buttons.macro_kind,
+            macro_payload: buttons.macro_payload,
+            macro_mode: buttons.macro_mode,
+            macro_repeat: buttons.macro_repeat,
             profile,
             profile_limit,
             actions: form.actions,
+            pages,
+            placeholder,
+            toasts,
+            device_status,
+            progress,
+            spinner,
         }
+    }
+
+    pub fn show_settings(&self) {
+        self.pages.set_visible_child_name("settings");
+    }
+
+    pub fn show_placeholder(&self, title: &str, description: &str) {
+        self.placeholder.set_title(title);
+        // The description is Pango markup, and errors may contain '<' or '&'.
+        self.placeholder
+            .set_description(Some(&glib::markup_escape_text(description)));
+        self.pages.set_visible_child_name("placeholder");
+    }
+
+    pub fn set_device_status(&self, text: &str) {
+        self.device_status.set_text(text);
+    }
+
+    pub fn set_progress(&self, text: &str) {
+        self.progress.set_text(text);
+    }
+
+    pub fn set_busy(&self, busy: bool) {
+        self.spinner.set_visible(busy);
+        self.spinner.set_spinning(busy);
+        self.progress.set_visible(busy);
+        self.device_status.set_visible(!busy);
+    }
+
+    pub fn toast(&self, text: &str) {
+        let toast = adw::Toast::builder()
+            .title(text)
+            .use_markup(false)
+            .timeout(3)
+            .build();
+        self.toasts.add_toast(toast);
+    }
+
+    /// Errors can be long, so they get a dialog rather than a one-line toast.
+    pub fn show_error(&self, heading: &str, details: &str) {
+        let dialog = adw::AlertDialog::new(Some(heading), Some(details));
+        dialog.add_response("close", "Close");
+        dialog.present(Some(&self.window));
     }
 }
 
-fn gio_menu() -> gtk::MenuButton {
-    let items = gtk::gio::Menu::new();
+pub fn show_about(parent: Option<&gtk::Window>) {
+    adw::AboutDialog::builder()
+        .application_name("Attack Shark G3")
+        .application_icon(super::APP_ID)
+        .version(env!("CARGO_PKG_VERSION"))
+        .developer_name("Attack Shark G3 Linux driver contributors")
+        .comments("Configure the Attack Shark G3 gaming mouse. This is a community project, not affiliated with Attack Shark.")
+        .license_type(gtk::License::MitX11)
+        .build()
+        .present(parent);
+}
+
+fn app_menu() -> gtk::MenuButton {
+    let items = gio::Menu::new();
+    items.append(Some("About Attack Shark G3"), Some("app.about"));
     items.append(Some("Quit"), Some("app.quit"));
     gtk::MenuButton::builder()
         .icon_name("open-menu-symbolic")
         .menu_model(&items)
-        .tooltip_text("App menu")
+        .tooltip_text("Main menu")
+        .primary(true)
         .build()
 }
 
-fn text(value: &str) -> gtk::Label {
-    gtk::Label::builder()
-        .label(value)
-        .xalign(0.0)
-        .wrap(true)
-        .build()
+fn performance_page(stack: &adw::ViewStack, form: &mut Form) {
+    let page = page(
+        stack,
+        "performance",
+        "Performance",
+        "preferences-system-symbolic",
+    );
+
+    let dpi = group(
+        &page,
+        "DPI stages",
+        "The DPI button cycles through these stages.",
+    );
+    form.apply(&dpi, "Apply", Action::Dpi);
+    let count = spin("Number of stages", 1.0, MAX_DPI_STAGES as f64, 1.0);
+    dpi.add(&count);
+    let (row, active) = Choice::row("Active stage", &[], "Unknown");
+    dpi.add(&row);
+    form.fields
+        .insert("active", Field::new(Input::Choice(active.clone())));
+    let rows: Vec<_> = (1..=MAX_DPI_STAGES)
+        .map(|stage| {
+            let row = spin(
+                &format!("Stage {stage}"),
+                f64::from(DPI_MIN),
+                f64::from(DPI_MAX),
+                50.0,
+            );
+            dpi.add(&row);
+            row
+        })
+        .collect();
+    let shown = rows.clone();
+    let show_enabled = move |count: &adw::SpinRow| {
+        let enabled = count.value() as u32;
+        let previous = active.value();
+        active.clear();
+        append_numbers(&active, 1..=enabled, "");
+        // Like Dpi::set_stages, fall back to stage 1 if the active stage was removed.
+        active.select(&previous);
+        for (i, row) in shown.iter().enumerate() {
+            row.set_visible(i < enabled as usize);
+        }
+    };
+    show_enabled(&count);
+    count.connect_value_notify(show_enabled);
+    form.fields
+        .insert("stages", Field::new(Input::Stages { count, rows }));
+
+    let sensor = group(&page, "Sensor", "");
+    form.apply(&sensor, "Apply", Action::Sensor);
+    form.number(&sensor, "Lift-off distance", "lod", [1, 2], " mm");
+    for (key, title, subtitle) in [
+        (
+            "motion_sync",
+            "Motion sync",
+            "Align sensor readings with USB polls",
+        ),
+        (
+            "angle_snap",
+            "Angle snapping",
+            "Straighten near-straight movement",
+        ),
+        ("ripple", "Ripple control", "Smooth jitter at high DPI"),
+    ] {
+        let row = adw::SwitchRow::builder()
+            .title(title)
+            .subtitle(subtitle)
+            .build();
+        sensor.add(&row);
+        form.fields.insert(key, Field::new(Input::Switch(row)));
+    }
+
+    let polling = group(&page, "Polling rate", "");
+    form.apply(&polling, "Apply", Action::Polling);
+    form.number(
+        &polling,
+        "Report frequency",
+        "polling",
+        POLLING_RATES.iter().copied(),
+        " Hz",
+    );
 }
 
-fn page(stack: &gtk::Stack, name: &str, title: &str) -> gtk::Box {
-    let scroll = gtk::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk::PolicyType::Never)
+fn power_page(stack: &adw::ViewStack, form: &mut Form) {
+    let page = page(stack, "power", "Power", "battery-good-symbolic");
+
+    let power = group(&page, "Power saving", "Minutes without movement.");
+    form.apply(&power, "Apply", Action::Power);
+    for (key, title, low, high, step) in [
+        ("sleep", "Sleep after", 0.5, 30.0, 0.5),
+        ("deep_sleep", "Deep sleep after", 1.0, 60.0, 1.0),
+    ] {
+        let row = spin(title, low, high, step);
+        power.add(&row);
+        form.fields.insert(key, Field::new(Input::Spin(row)));
+    }
+}
+
+struct Buttons {
+    labels: NamedWidgets<gtk::Label>,
+    remap_button: Choice,
+    remap_action: Choice,
+    custom_action: adw::EntryRow,
+    macro_button: Choice,
+    macro_kind: Choice,
+    macro_payload: adw::EntryRow,
+    macro_mode: Choice,
+    macro_repeat: adw::SpinRow,
+}
+
+fn buttons_page(stack: &adw::ViewStack, form: &mut Form) -> Buttons {
+    let page = page(stack, "buttons", "Buttons", "input-mouse-symbolic");
+
+    let assignments = group(&page, "Current assignments", "");
+    let mut labels = HashMap::new();
+    for &(key, title) in BUTTONS {
+        let label = gtk::Label::builder()
+            .label("—")
+            .css_classes(["dim-label"])
+            .build();
+        let row = adw::ActionRow::builder().title(title).build();
+        row.add_suffix(&label);
+        assignments.add(&row);
+        labels.insert(key, label);
+    }
+
+    let response = group(
+        &page,
+        "Button response",
+        "Raise the debounce time if single clicks register twice.",
+    );
+    form.apply(&response, "Apply", Action::Debounce);
+    form.number(
+        &response,
+        "Debounce",
+        "debounce",
+        (4..=50).step_by(2),
+        " ms",
+    );
+
+    let remap = group(&page, "Remap a button", "");
+    form.apply(&remap, "Assign", Action::Remap);
+    let (row, remap_button) = Choice::row("Button", BUTTONS, "Choose a button");
+    remap.add(&row);
+    let (row, remap_action) = Choice::row("Action", &[], "Custom");
+    for (name, _) in ACTIONS {
+        remap_action.append(name, &name.replace('-', " "));
+    }
+    row.set_expression(Some(&gtk::PropertyExpression::new(
+        gtk::StringObject::static_type(),
+        gtk::Expression::NONE,
+        "string",
+    )));
+    row.set_enable_search(true);
+    remap.add(&row);
+    let custom_action = adw::EntryRow::builder()
+        .title("Custom action, for example key:ctrl+c")
         .build();
-    let content = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(14)
-        .margin_top(16)
-        .margin_bottom(20)
-        .margin_start(24)
-        .margin_end(24)
-        .build();
-    scroll.set_child(Some(&content));
-    stack.add_titled(&scroll, Some(name), title);
-    content
+    remap.add(&custom_action);
+    remap_action.connect_changed(glib::clone!(
+        #[weak]
+        custom_action,
+        move |value| custom_action.set_visible(value.is_empty())
+    ));
+
+    let macros = group(
+        &page,
+        "Onboard macro",
+        "Stored in the mouse, so it works on any computer.",
+    );
+    form.apply(&macros, "Save to mouse", Action::Macro);
+    let (row, macro_button) = Choice::row("Button", BUTTONS, "Choose a button");
+    macros.add(&row);
+    let (row, macro_kind) = Choice::row(
+        "Input type",
+        &[("script", "Script"), ("text", "Type text (US layout)")],
+        "Choose a type",
+    );
+    macros.add(&row);
+    let macro_payload = adw::EntryRow::new();
+    macros.add(&macro_payload);
+    macro_kind.connect_changed(glib::clone!(
+        #[weak]
+        macro_payload,
+        move |value| macro_payload.set_title(if value == "text" {
+            "Text to type"
+        } else {
+            "Script, for example tap:a wait:500 tap:b"
+        })
+    ));
+    macro_kind.select("script");
+    let (row, macro_mode) = Choice::row(
+        "Playback",
+        &[
+            ("once", "Fixed number of times"),
+            ("toggle", "Until pressed again"),
+            ("hold", "While held"),
+        ],
+        "Choose playback",
+    );
+    macros.add(&row);
+    let macro_repeat = spin("Repetitions", 1.0, 255.0, 1.0);
+    macros.add(&macro_repeat);
+    macro_mode.connect_changed(glib::clone!(
+        #[weak]
+        macro_repeat,
+        move |value| macro_repeat.set_visible(value == "once")
+    ));
+    macro_mode.select("once");
+
+    Buttons {
+        labels,
+        remap_button,
+        remap_action,
+        custom_action,
+        macro_button,
+        macro_kind,
+        macro_payload,
+        macro_mode,
+        macro_repeat,
+    }
 }
 
-fn grid_with_spacing() -> gtk::Grid {
-    gtk::Grid::builder()
-        .column_spacing(18)
-        .row_spacing(9)
-        .build()
+fn profiles_page(stack: &adw::ViewStack, form: &mut Form) -> (Choice, Choice) {
+    let page = page(stack, "profiles", "Profiles", "user-bookmarks-symbolic");
+
+    let profiles = group(
+        &page,
+        "Onboard profiles",
+        "Every other page edits the active profile.",
+    );
+    let (row, profile) = Choice::row("Active profile", &[], "Choose a profile");
+    row.add_suffix(&form.button("Switch", Action::SwitchProfile));
+    profiles.add(&row);
+    let (row, limit) = Choice::row("Profiles in rotation", &[], "Choose a limit");
+    append_numbers(&limit, 1..=u32::from(MAX_PROFILES), "");
+    row.add_suffix(&form.button("Set", Action::ProfileLimit));
+    profiles.add(&row);
+
+    let backup = group(
+        &page,
+        "Backup",
+        "Includes DPI, sensor, power, polling and button settings. Macro recordings are not included.",
+    );
+    for (title, subtitle, label, action) in [
+        (
+            "Save a backup",
+            "Write the active profile to a file",
+            "Save…",
+            Action::Backup,
+        ),
+        (
+            "Restore a backup",
+            "Replace the active profile with a saved one",
+            "Restore…",
+            Action::Restore,
+        ),
+    ] {
+        let row = adw::ActionRow::builder()
+            .title(title)
+            .subtitle(subtitle)
+            .build();
+        row.add_suffix(&form.button(label, action));
+        backup.add(&row);
+    }
+    (profile, limit)
 }
 
-fn panel(page: &gtk::Box, title: &str) -> gtk::Grid {
-    let panel = gtk::Box::new(gtk::Orientation::Vertical, 14);
-    panel.add_css_class("panel");
-    let heading = text(title);
-    heading.add_css_class("section");
-    panel.append(&heading);
-    let grid = grid_with_spacing();
-    panel.append(&grid);
-    page.append(&panel);
-    grid
+fn page(stack: &adw::ViewStack, name: &str, title: &str, icon: &str) -> adw::PreferencesPage {
+    let page = adw::PreferencesPage::new();
+    stack.add_titled_with_icon(&page, Some(name), title, icon);
+    page
 }
 
-fn row(grid: &gtk::Grid, row: i32, title: &str, widget: &impl IsA<gtk::Widget>) {
-    grid.attach(&text(title), 0, row, 1, 1);
-    widget.set_hexpand(true);
-    grid.attach(widget, 1, row, 1, 1);
+fn group(page: &adw::PreferencesPage, title: &str, description: &str) -> adw::PreferencesGroup {
+    let group = adw::PreferencesGroup::builder().title(title).build();
+    if !description.is_empty() {
+        group.set_description(Some(description));
+    }
+    page.add(&group);
+    group
+}
+
+fn spin(title: &str, low: f64, high: f64, step: f64) -> adw::SpinRow {
+    let row = adw::SpinRow::with_range(low, high, step);
+    row.set_title(title);
+    row.set_snap_to_ticks(true);
+    row
 }
 
 #[derive(Default)]
@@ -531,44 +736,59 @@ struct Form {
 }
 
 impl Form {
-    fn entry(&mut self, grid: &gtk::Grid, y: i32, title: &str, key: &'static str, hint: &str) {
-        let entry = gtk::Entry::builder().placeholder_text(hint).build();
-        row(grid, y, title, &entry);
-        self.fields.insert(key, Field::Entry(entry));
-    }
-    fn choice(
-        &mut self,
-        grid: &gtk::Grid,
-        y: i32,
-        title: &str,
-        key: &'static str,
-        options: &[(&str, &str)],
-    ) {
-        let combo = Choice::new(options, "Unknown");
-        row(grid, y, title, combo.widget());
-        self.fields.insert(key, Field::Choice(combo));
-    }
     fn number(
         &mut self,
-        grid: &gtk::Grid,
-        y: i32,
+        group: &adw::PreferencesGroup,
         title: &str,
         key: &'static str,
         values: impl IntoIterator<Item = u32>,
         unit: &str,
     ) {
-        let combo = Choice::new(&[], "Unknown");
-        append_numbers(&combo, values, unit);
-        row(grid, y, title, combo.widget());
-        self.fields.insert(key, Field::Choice(combo));
+        let (row, choice) = Choice::row(title, &[], "Unknown");
+        append_numbers(&choice, values, unit);
+        group.add(&row);
+        self.fields.insert(key, Field::new(Input::Choice(choice)));
     }
-    fn apply(&mut self, grid: &gtk::Grid, y: i32, title: &str, action: Action) {
+
+    fn button(&mut self, label: &str, action: Action) -> gtk::Button {
         let button = gtk::Button::builder()
-            .label(title)
-            .halign(gtk::Align::End)
+            .label(label)
+            .valign(gtk::Align::Center)
             .build();
+        self.actions.push((button.clone(), action));
+        button
+    }
+
+    fn apply(&mut self, group: &adw::PreferencesGroup, label: &str, action: Action) {
+        let button = self.button(label, action);
         button.add_css_class("suggested-action");
-        grid.attach(&button, 0, y, 2, 1);
-        self.actions.push((button, action));
+        group.set_header_suffix(Some(&button));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a display, run with xvfb-run"]
+    fn active_stage_tracks_enabled_stages() {
+        adw::init().unwrap();
+        let mut form = Form::default();
+        performance_page(&adw::ViewStack::new(), &mut form);
+        let stages = &form.fields["stages"];
+        let active = &form.fields["active"];
+        stages.set("400,800,1600");
+        active.set("3");
+        let Input::Stages { count, .. } = &stages.input else {
+            unreachable!()
+        };
+        count.set_value(4.0);
+        assert_eq!(active.value(), "3");
+        count.set_value(2.0);
+        assert_eq!(active.value(), "1");
+        assert_eq!(stages.value(), "400,800");
+        active.input.set("3");
+        assert_eq!(active.value(), "1");
     }
 }

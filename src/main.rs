@@ -1,9 +1,10 @@
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 
 use g3::device::{Mouse, Snapshot, format_backup, parse_backup, save_backup};
 use g3::hidraw::discover;
@@ -55,6 +56,7 @@ enum Command {
     Dump,
     /// Save the active profile to a file
     Backup {
+        /// Destination file (default: the automatic backup folder)
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
@@ -68,7 +70,7 @@ enum Command {
         /// Active stage (1-based)
         #[arg(long)]
         active: Option<u8>,
-        /// Stage indicator colour, e.g. --color 1=ff0000 (repeatable)
+        /// Stage indicator colour (no effect on the G3, which has no lights), e.g. --color 1=ff0000 (repeatable)
         #[arg(long)]
         color: Vec<String>,
     },
@@ -77,20 +79,24 @@ enum Command {
         /// Lift-off distance in mm (1 or 2)
         #[arg(long)]
         lod: Option<u8>,
+        /// Ripple control (smooths jitter at high DPI)
         #[arg(long)]
         ripple: Option<Toggle>,
+        /// Angle snapping (straightens near-straight movement)
         #[arg(long)]
         angle_snap: Option<Toggle>,
+        /// Motion sync (aligns sensor readings with USB polls)
         #[arg(long)]
         motion_sync: Option<Toggle>,
     },
     /// Show or set the polling rate (125, 250, 500, 1000 Hz)
     Polling { hz: Option<u32> },
-    /// Show or change lighting
+    /// Show or change lighting (for related mice; the G3 has no lights)
     Lighting {
+        /// off, static, breathing, neon, color-breathing, static-dpi or breathing-dpi
         #[arg(long)]
         mode: Option<String>,
-        /// RRGGBB
+        /// Light colour as RRGGBB
         #[arg(long)]
         color: Option<String>,
         /// Animation speed 1 (slow) - 5 (fast)
@@ -121,6 +127,7 @@ enum Command {
         /// Text to type (US layout)
         #[arg(long)]
         text: Option<String>,
+        /// Playback mode
         #[arg(long, value_enum, default_value_t = MacroMode::Once)]
         mode: MacroMode,
         /// Repetitions for --mode once
@@ -135,11 +142,18 @@ enum Command {
     Profile(ProfileCmd),
     /// Wait for the next battery report from the mouse
     Battery {
+        /// Seconds to wait
         #[arg(long, default_value_t = 30)]
         timeout: u64,
     },
     /// Print live events (DPI button, profile switches, battery)
     Monitor,
+    /// Print a shell completion script
+    #[command(hide = true)]
+    Completions { shell: clap_complete::Shell },
+    /// Print the manual page
+    #[command(hide = true)]
+    Man,
 }
 
 #[derive(Subcommand)]
@@ -239,6 +253,11 @@ fn open(cli: &Cli) -> Result<Mouse> {
 fn run(cli: Cli) -> Result<()> {
     match &cli.command {
         Command::List => cmd_list(),
+        Command::Completions { shell } => {
+            clap_complete::generate(*shell, &mut Cli::command(), "g3ctl", &mut std::io::stdout());
+            Ok(())
+        }
+        Command::Man => cmd_man(),
         Command::Info => {
             let mut m = open(&cli)?;
             let version = m.read_version().ok();
@@ -506,6 +525,71 @@ fn run(cli: Cli) -> Result<()> {
         }
     }
 }
+
+/// Renders one page covering every subcommand, so there is a single file to install.
+fn cmd_man() -> Result<()> {
+    let mut command = Cli::command();
+    command.build();
+    let man = clap_mangen::Man::new(command.clone());
+    let mut out = Vec::new();
+    man.render_title(&mut out)?;
+    man.render_name_section(&mut out)?;
+    man.render_synopsis_section(&mut out)?;
+    man.render_description_section(&mut out)?;
+    man.render_options_section(&mut out)?;
+    writeln!(out, ".SH COMMANDS")?;
+    write_man_commands(&mut out, &command)?;
+    out.extend_from_slice(MAN_FOOTER.as_bytes());
+    std::io::stdout().write_all(&out)?;
+    Ok(())
+}
+
+fn write_man_commands(out: &mut Vec<u8>, command: &clap::Command) -> Result<()> {
+    for sub in command
+        .get_subcommands()
+        .filter(|sub| !sub.is_hide_set() && sub.get_name() != "help")
+    {
+        if sub.has_subcommands() {
+            write_man_commands(out, sub)?;
+            continue;
+        }
+        let usage = sub.clone().render_usage().to_string();
+        let usage = usage.trim_start_matches("Usage: ").replace('-', "\\-");
+        writeln!(out, ".SS \"{usage}\"")?;
+        if let Some(about) = sub.get_about() {
+            writeln!(out, "{about}")?;
+        }
+        for arg in sub
+            .get_arguments()
+            .filter(|arg| !arg.is_global_set() && arg.get_id() != "help")
+        {
+            let Some(help) = arg.get_help() else { continue };
+            let name = arg.get_long().map_or_else(
+                || arg.get_id().as_str().to_uppercase(),
+                |long| format!("\\-\\-{}", long.replace('-', "\\-")),
+            );
+            writeln!(out, ".TP\n\\fB{name}\\fR\n{help}")?;
+        }
+    }
+    Ok(())
+}
+
+const MAN_FOOTER: &str = r#".SH FILES
+.TP
+\fI~/.local/share/attack\-shark\-g3/backups/\fR
+Automatic profile backups, saved before each change. \fBXDG_DATA_HOME\fR is respected.
+.TP
+\fI/usr/lib/udev/rules.d/70\-attack\-shark\-g3.rules\fR
+Gives the logged\-in user access to the configuration interface.
+.SH EXIT STATUS
+0 on success, 1 when a command fails, 2 for invalid arguments.
+.SH EXAMPLES
+.nf
+g3ctl dpi \-\-stages 400,800,1600,3200 \-\-active 2
+g3ctl polling 1000
+g3ctl button set forward key:ctrl+c
+.fi
+"#;
 
 fn cmd_list() -> Result<()> {
     let devices = discover()?;

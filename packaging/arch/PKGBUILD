@@ -1,0 +1,39 @@
+# Builds from this checkout: cd packaging/arch && makepkg -si
+pkgbase=attack-shark-g3
+pkgname=(attack-shark-g3 attack-shark-g3-dkms)
+pkgver=0.2.0
+pkgrel=2
+arch=(x86_64 aarch64)
+license=(MIT)
+makedepends=(cargo gtk4 libadwaita pkgconf)
+options=(!lto !debug)
+
+_root=$(realpath "$startdir/../..")
+
+build() {
+  make -C "$_root" CARGO_TARGET_DIR="$srcdir/target"
+}
+
+check() {
+  cd "$_root"
+  cargo test --release --locked --features ui --target-dir "$srcdir/target"
+}
+
+package_attack-shark-g3() {
+  pkgdesc='Configuration tool and desktop app for the Attack Shark G3 mouse'
+  depends=(glibc gcc-libs gtk4 libadwaita hicolor-icon-theme)
+  optdepends=('attack-shark-g3-dkms: show the mouse battery in the desktop')
+
+  make -C "$_root" CARGO_TARGET_DIR="$srcdir/target" DESTDIR="$pkgdir" PREFIX=/usr install
+  install -Dm644 "$_root/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
+
+package_attack-shark-g3-dkms() {
+  pkgdesc='Kernel module that reports the Attack Shark G3 battery'
+  arch=(any)
+  license=('GPL-2.0-only OR MIT')
+  depends=(dkms)
+
+  make -C "$_root" DESTDIR="$pkgdir" install-dkms
+  install -Dm644 "$_root/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

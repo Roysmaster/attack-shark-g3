@@ -1,1 +1,20 @@
-target/
+/target/
+*.AppImage
+
+# Kernel module build output
+/kernel/**/*.o
+/kernel/**/*.ko
+/kernel/**/*.mod
+/kernel/**/*.mod.c
+/kernel/**/*.mod.S
+/kernel/**/.*.cmd
+/kernel/.depcheck.mk
+/kernel/.module-common.o
+/kernel/Module.symvers
+/kernel/modules.order
+/kernel/selftest/uhid-battery
+
+# makepkg output
+/packaging/arch/pkg/
+/packaging/arch/src/
+/packaging/arch/*.pkg.tar.*

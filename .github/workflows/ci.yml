@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    steps:
+      - run: pacman -Syu --noconfirm git make gcc rust gtk4 libadwaita pkgconf appstream desktop-file-utils xorg-server-xvfb xorg-xauth
+      - uses: actions/checkout@v4
+      - run: make check
+      - run: xvfb-run -a cargo test --locked --features ui --bin g3-settings -- --ignored
+      - run: make
+      - run: make install DESTDIR=/tmp/root PREFIX=/usr
+      - run: desktop-file-validate ui/*.desktop
+      - run: appstreamcli validate --no-net ui/*.metainfo.xml
+
+  kernel:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y linux-headers-generic
+      - run: make -C kernel KDIR="$(ls -d /usr/src/linux-headers-*-generic | sort -V | tail -n1)"
+      - run: cc -Wall -Wextra -Werror -o /tmp/uhid-battery kernel/selftest/uhid-battery.c

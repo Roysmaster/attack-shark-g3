@@ -2,9 +2,10 @@
 Type=Application
 Name=Attack Shark G3
 GenericName=Mouse Settings
-Comment=Configure DPI, buttons, lighting, and onboard mouse profiles
+Comment=Configure DPI, buttons, power saving, and onboard mouse profiles
 Exec=g3-settings
-Icon=input-mouse
+Icon=io.github.attackshark.G3Settings
 Terminal=false
 Categories=Settings;HardwareSettings;
+Keywords=mouse;dpi;gaming;polling;macro;
 StartupNotify=true

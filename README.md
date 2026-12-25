@@ -5,18 +5,38 @@ vendor software. It is written in Rust and talks to the mouse directly through
 `/dev/hidraw`. The Rust GTK desktop app uses the same driver and appears in the
 application menu as **Attack Shark G3**.
 
-The kernel's generic HID driver already handles movement, clicks and the wheel.
-Everything the Windows app does is configuration stored in the mouse itself, and
-this tool handles that part.
+## How it fits together
+
+| Part | Role |
+|---|---|
+| Linux HID core | Movement, clicks and the wheel. These work without this project. |
+| `g3ctl` | Reads and changes the settings stored in the mouse. |
+| `g3-settings` | Desktop app built on `g3ctl`. |
+| udev rule | Lets the logged-in user configure the mouse without root. |
+| `hid-attack-shark` | Optional kernel module that reports the battery to the desktop. |
+
+Settings are handled outside the kernel on purpose: a bug there cannot crash the
+system, and no module is needed to change DPI or buttons.
+
+## Supported devices
+
+| USB ID | Device | Status |
+|---|---|---|
+| `1d57:fa60` | 2.4 GHz receiver | Tested with the G3 |
+| `1d57:fa61` | Wired, X3 family | Expected to work, not confirmed |
+| `1d57:fa55` | Wired, X11 family | Expected to work, not confirmed |
+
+The G3 has no lights of its own. The lights on its charging station are changed
+with the station's button. `g3ctl lighting` and `g3ctl dpi --color` exist for
+related mice that share the protocol and have no visible effect on the G3.
 
 ## Features
 
 | Feature | Command |
 |---|---|
-| DPI stages (1–8, 50–26000 in steps of 50), active stage, stage colours | `g3ctl dpi` |
+| DPI stages (1–8, 50–26000 in steps of 50), active stage | `g3ctl dpi` |
 | Polling rate 125 / 250 / 500 / 1000 Hz | `g3ctl polling` |
 | Lift-off distance, ripple control, angle snapping, motion sync | `g3ctl sensor` |
-| Lighting mode, colour and speed | `g3ctl lighting` |
 | Sleep and deep-sleep timers | `g3ctl power` |
 | Button debounce | `g3ctl debounce` |
 | Button remapping: mouse buttons, DPI, media keys, keyboard shortcuts, profiles | `g3ctl button` |
@@ -28,29 +48,77 @@ this tool handles that part.
 
 ## Install
 
+### AppImage
+
+The [latest AppImage](https://github.com/Roysmaster/attack-shark-g3/releases/latest/download/Attack_Shark_G3-x86_64.AppImage) includes the desktop app, CLI and udev rule. It uses the host's
+GTK 4.10+ and libadwaita 1.5+ libraries. On x86-64 Linux, run these commands from
+the download folder.
+
 ```sh
-# Build and install the driver for your user.
-cargo build --release --locked
-install -Dm755 target/release/g3ctl "$HOME/.local/bin/g3ctl"
+chmod +x Attack_Shark_G3-x86_64.AppImage
+./Attack_Shark_G3-x86_64.AppImage --install-udev  # once, then reconnect the mouse or receiver
+./Attack_Shark_G3-x86_64.AppImage                 # open the desktop app
+./Attack_Shark_G3-x86_64.AppImage --cli --help
+```
 
-# Build and install the optional desktop app. It requires GTK 4.10+ and pkg-config.
-# On CachyOS or Arch, install the gtk4 and pkgconf packages.
-cargo build --release --locked --features ui --bin g3-settings
-install -Dm755 target/release/g3-settings "$HOME/.local/bin/g3-settings"
-install -d "${XDG_DATA_HOME:-$HOME/.local/share}/applications"
-sed "s|^Exec=g3-settings$|Exec=\"$HOME/.local/bin/g3-settings\"|" \
-  ui/io.github.attackshark.G3Settings.desktop \
-  > "${XDG_DATA_HOME:-$HOME/.local/share}/applications/io.github.attackshark.G3Settings.desktop"
+To build the AppImage from source, install Rust, GTK 4.10+ and libadwaita 1.5+
+development files, pkg-config, `appstreamcli` and `appimagetool` on your PATH. Run
+`./appimage/build.sh` from the repository root. It builds both programs and writes the AppImage to `target/`
+or `$CARGO_TARGET_DIR`. For an offline build with cached dependencies, pass
+`--no-appstream --runtime-file /path/to/runtime-x86_64` to the script.
+Validate the bundled metadata offline with `appstreamcli validate --no-net ui/*.metainfo.xml`.
 
-# Grant the active desktop user access to the configuration interface.
-sudo install -Dm644 udev/70-attack-shark-g3.rules /etc/udev/rules.d/70-attack-shark-g3.rules
+### Arch Linux and CachyOS
+
+```sh
+cd packaging/arch
+makepkg -si
+```
+
+This builds two packages: `attack-shark-g3` (the CLI, desktop app and udev rule)
+and `attack-shark-g3-dkms` (the kernel module).
+
+### Other distributions
+
+Install Rust 1.92+, GTK 4.10+ and libadwaita 1.5+ development files, and
+pkg-config. Then:
+
+```sh
+make                 # as your normal user; add UI=0 to skip the desktop app
+sudo make install    # to /usr/local; add UI=0 here too if you used it above
 sudo udevadm control --reload
 # Unplug and reconnect the receiver or USB cable.
 ```
 
+`sudo make uninstall` removes the installed files.
+
+### Kernel module (optional)
+
+`hid-attack-shark` shows the mouse battery in your desktop's power settings.
+Everything else works without it. You need DKMS and your kernel's headers. The
+Arch package installs the module for you. On other distributions:
+
+```sh
+sudo make install-dkms
+sudo dkms install hid-attack-shark/0.2.0
+sudo modprobe hid-attack-shark
+upower -d            # the mouse appears once it sends a battery report
+```
+
+UPower may list the mouse as a keyboard. The receiver also has a keyboard
+interface, for shortcuts and macros, and UPower gives that priority. The battery
+level is not affected.
+
+The module loads automatically when the mouse is connected. With Secure Boot
+enabled, DKMS must sign it with a key that your firmware trusts.
+
+To remove it, run `sudo modprobe -r hid-attack-shark`, then
+`sudo dkms remove hid-attack-shark/0.2.0 --all`.
+
+## Desktop app
+
 Open **Attack Shark G3** from the application menu. If the mouse is asleep,
-move it and click **Refresh**. To use the CLI, put `$HOME/.local/bin` on your
-`PATH` or call `~/.local/bin/g3ctl` directly.
+move it and click the refresh button.
 
 The desktop app displays the battery as a charge icon and a percentage. If
 reports stop arriving, it labels the previous reading **last seen** after 30
@@ -65,10 +133,8 @@ its window. To stop the app, choose **Quit** from its menu or press **Ctrl+Q**.
 ```sh
 g3ctl info                                   # everything about the active profile
 g3ctl dpi --stages 400,800,1600,3200 --active 2
-g3ctl dpi --color 1=ff0000 --color 2=00ff00
 g3ctl polling 1000
 g3ctl sensor --lod 1 --motion-sync on --angle-snap off --ripple off
-g3ctl lighting --mode breathing --color 00aaff --speed 3
 g3ctl power --sleep 2 --deep-sleep 10
 g3ctl debounce 8
 
@@ -79,7 +145,7 @@ g3ctl button set back play-pause
 g3ctl button set dpi dpi-cycle
 
 g3ctl macro forward --text "gg wp"
-g3ctl macro back --script "down:lctrl tap:c up:lctrl" 
+g3ctl macro back --script "down:lctrl tap:c up:lctrl"
 g3ctl macro back --script "tap:1 wait:500 tap:2" --mode hold
 
 g3ctl profile show
@@ -134,31 +200,24 @@ While a read is in progress, the 2.4 GHz receiver pauses pointer movement for
 about half a second. That pause is normal. If reads fail, the mouse is probably
 asleep: move it and try again.
 
-## Protocol
+## Development
 
-The G3's receiver (`1d57:fa60`) is shared by several Attack Shark mice (X3, X6,
-R1, X11, ...). The G3 uses the "X3/M600" dialect:
+```sh
+make check           # formatting, lints and tests
+xvfb-run -a cargo test --locked --features ui --bin g3-settings -- --ignored
+make module          # build the kernel module for the running kernel
+```
 
-- **Transport.** Feature reports on interface 2. A read is armed by sending
-  `a0 RR LL 00 PP 00 00 00`, then waiting until feature report `0xa0` returns
-  `a0 01`, then reading report `RR`.
-- **Reports.**
+`kernel/selftest/uhid-battery.c` emulates the mouse to test the module. Run it as
+root in a virtual machine with `uhid` and `hid-attack-shark` loaded.
 
-  | Report | Contents |
-  |---|---|
-  | `0x04` | DPI and sensor |
-  | `0x05` | Lighting, sleep and debounce |
-  | `0x06` | Polling rate |
-  | `0x08` | Button table |
-  | `0x09` | Macro pages |
-  | `0x0c` | Profile metadata |
-  | `0x0b` | Version |
-  | `0x03` | Input events: battery, DPI stage, profile, write acknowledgements |
-- **Checksums.** Reports 0x04, 0x05 and 0x08 end with a big-endian 16-bit sum of
-  their payload. Report 0x06 and the profile report use complement bytes.
+The mouse protocol is described in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
-`src/protocol.rs` has the full byte layouts, and its unit tests use packets
-captured from real hardware.
+## License
+
+MIT; see [LICENSE](LICENSE). The kernel module is dual-licensed, GPL-2.0 or MIT.
+
+This is a community project and is not affiliated with Attack Shark.
 
 ## Credits
 
