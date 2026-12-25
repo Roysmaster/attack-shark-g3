@@ -5,6 +5,21 @@ vendor software. It is written in Rust and talks to the mouse directly through
 `/dev/hidraw`. The Rust GTK desktop app uses the same driver and appears in the
 application menu as **Attack Shark G3**.
 
+[Download the x86-64 AppImage](https://github.com/Roysmaster/attack-shark-g3/releases/latest/download/Attack_Shark_G3-x86_64.AppImage) · [Installation instructions](#install)
+
+## Screenshots
+
+Select a screenshot to view it at full size.
+
+<p align="center">
+  <a href="docs/screenshots/performance.png"><img width="48%" src="docs/screenshots/performance.png" alt="Performance tab with six DPI stages, sensor switches and polling rate"></a>
+  <a href="docs/screenshots/buttons.png"><img width="48%" src="docs/screenshots/buttons.png" alt="Buttons tab with assignments, debounce, remapping and the macro editor"></a>
+</p>
+<p align="center">
+  <a href="docs/screenshots/profiles.png"><img width="48%" src="docs/screenshots/profiles.png" alt="Profiles tab with onboard profile selection and backup controls"></a>
+  <a href="docs/screenshots/power.png"><img width="48%" src="docs/screenshots/power.png" alt="Power tab with sleep timers and battery level"></a>
+</p>
+
 ## How it fits together
 
 | Part | Role |
